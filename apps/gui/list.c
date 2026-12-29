@@ -102,10 +102,14 @@ static void wheel_overlay_note(struct gui_synclist *lists, int delta)
         || !lists->callback_get_item_name)
         return;
     char buf[MAX_PATH];
-    const char *name = lists->callback_get_item_name(lists->selected_item,
-                                                     lists->data,
-                                                     buf, sizeof(buf));
-    char c = name ? name[0] : '\0';
+    const unsigned char *name =
+        (const unsigned char *)lists->callback_get_item_name(lists->selected_item,
+                                                             lists->data,
+                                                             buf, sizeof(buf));
+    /* the callback may return a virtual language pointer (e.g. tagtree's
+     * special <All tracks> entries) — resolve it before dereferencing */
+    const char *resolved = name ? P2STR(name) : NULL;
+    char c = resolved ? resolved[0] : '\0';
     if (c >= 'a' && c <= 'z')
         c -= 'a' - 'A';
     else if (!(c >= 'A' && c <= 'Z'))
