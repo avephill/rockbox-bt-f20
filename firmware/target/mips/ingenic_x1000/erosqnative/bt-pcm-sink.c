@@ -173,6 +173,25 @@ static struct {
  * distress episode at t=370). A downshift with NO recent probe is a new
  * distress episode and resets the backoff to the base period. */
 #define AAC_ADAPT_PROBE_WINDOW_MS (2 * 60000)
+/* Survival tier, only ever reached by adaptation. At 64 kbps a frame
+ * (~190 B + 16 B of L2CAP/RTP headers) is just over one DH3's 183 B, so
+ * every frame still costs TWO baseband packets. At 48 kbps (~145 B) it
+ * fits one. The 2026-12 pants-pocket log shows why that matters: for ~20 s
+ * stretches the link carried only 27-60 frames per 2 s at 64 kbps (87 is
+ * real time) — halving the packets per frame is roughly the difference
+ * between that and keeping up. */
+#define AAC_ADAPT_FLOOR 48000
+/* Backlog = audio time we owe the sink (s_samples_ready). Gaps alone miss
+ * the worst case: a link that keeps sending, but slower than real time,
+ * never shows a 200 ms gap yet falls seconds behind. So a backlog past
+ * BACKLOG_MAX_MS is itself distress and drops straight to the floor, and
+ * the excess is discarded down to BACKLOG_KEEP_MS instead of being sent
+ * later: it used to go out at 2.3x real time for up to 8 s once the link
+ * came back, overflowing the sink's buffer and stretching every outage.
+ * Nothing is lost by discarding — unpulled PCM just stays in Rockbox, so
+ * the music resumes where it stopped. */
+#define BACKLOG_MAX_MS   300
+#define BACKLOG_KEEP_MS  120
 #define AAC_ADAPT_RECOVER_MAX_MS  (8 * 60000)
 static uint32_t s_aac_cur_bitrate;    /* current encode rate (<= negotiated) */
 static bool     s_aac_rate_pending;   /* swap encoder at next idle point */
@@ -182,6 +201,7 @@ static uint32_t s_adapt_last_bad_ms;  /* last distress gap (0 = never) */
 static uint32_t s_adapt_last_shift_ms;/* last rate shift / stream start */
 static uint32_t s_adapt_recover_ms = AAC_ADAPT_RECOVER_MS; /* current backoff */
 static uint32_t s_adapt_last_up_ms;   /* last upshift (0 = none yet) */
+static uint32_t s_backlog_dropped_ms; /* audio time discarded this episode */
 
 /* ---- audio pacing ----
  *
@@ -306,18 +326,21 @@ static uint32_t aac_adapt_step_down(uint32_t cur)
 {
     if(cur > 96000) return 96000;
     if(cur > 64000) return 64000;
+    if(cur > AAC_ADAPT_FLOOR) return AAC_ADAPT_FLOOR;
     return cur;                       /* already at the floor */
 }
 
 static uint32_t aac_adapt_step_up(uint32_t cur, uint32_t ceiling)
 {
-    uint32_t next = (cur < 96000) ? 96000 : ceiling;
+    uint32_t next = (cur < 64000) ? 64000 : (cur < 96000) ? 96000 : ceiling;
     return next > ceiling ? ceiling : next;
 }
 
 /* Feed one send-gap measurement to the adaptive-bitrate logic. Downshifts
  * (via s_aac_rate_pending; audio_tick applies it between frames) once
  * AAC_ADAPT_TRIGGER distress gaps land inside one window. */
+static void aac_adapt_shift_down(uint32_t now, uint32_t next, const char* why);
+
 static void aac_adapt_note_gap(uint32_t now, uint32_t dt)
 {
     if(dt < AAC_ADAPT_GAP_MS) return;
@@ -328,10 +351,15 @@ static void aac_adapt_note_gap(uint32_t now, uint32_t dt)
         return;
     }
     if(++s_adapt_gap_count < AAC_ADAPT_TRIGGER) return;
+    aac_adapt_shift_down(now, aac_adapt_step_down(s_aac_cur_bitrate), "gaps");
+}
+
+static void aac_adapt_shift_down(uint32_t now, uint32_t next, const char* why)
+{
+    s_adapt_last_bad_ms = now;
     s_adapt_gap_count = 0;
     s_adapt_win_start = 0;
-    uint32_t next = aac_adapt_step_down(s_aac_cur_bitrate);
-    if(next == s_aac_cur_bitrate) return;
+    if(next >= s_aac_cur_bitrate) return;
     /* probe-failure backoff: see comment at AAC_ADAPT_PROBE_WINDOW_MS */
     if(s_adapt_last_up_ms != 0
        && now - s_adapt_last_up_ms < AAC_ADAPT_PROBE_WINDOW_MS) {
@@ -343,8 +371,8 @@ static void aac_adapt_note_gap(uint32_t now, uint32_t dt)
     } else {
         s_adapt_recover_ms = AAC_ADAPT_RECOVER_MS;
     }
-    bt_link_logf("AAC rate %lu -> %lu (gaps)",
-                 (unsigned long)s_aac_cur_bitrate, (unsigned long)next);
+    bt_link_logf("AAC rate %lu -> %lu (%s)",
+                 (unsigned long)s_aac_cur_bitrate, (unsigned long)next, why);
     s_aac_cur_bitrate     = next;
     s_aac_rate_pending    = true;
     s_adapt_last_shift_ms = now;
@@ -486,6 +514,23 @@ static void audio_tick(btstack_timer_source_t* t)
     while (s_acc_missed >= 1000) { n++; s_acc_missed -= 1000; }
     s_time_sent_ms   = now;
     s_samples_ready += n;
+
+    /* Falling behind real time: see BACKLOG_MAX_MS. */
+    if(s_samples_ready > s_sample_rate * BACKLOG_MAX_MS / 1000) {
+        uint32_t keep = s_sample_rate * BACKLOG_KEEP_MS / 1000;
+        s_backlog_dropped_ms += (s_samples_ready - keep) * 1000 / s_sample_rate;
+        s_samples_ready = keep;
+        if(s_codec == BT_PCM_CODEC_AAC) {
+            if(s_aac_cur_bitrate > AAC_ADAPT_FLOOR)
+                aac_adapt_shift_down(now, AAC_ADAPT_FLOOR, "backlog");
+            else
+                s_adapt_last_bad_ms = now;   /* still struggling: no upshift */
+        }
+    } else if(s_backlog_dropped_ms && s_samples_ready < s_sample_rate / 20) {
+        /* caught up again — one line per episode with the audio time skipped */
+        bt_link_logf("behind: held back %lu ms", (unsigned long)s_backlog_dropped_ms);
+        s_backlog_dropped_ms = 0;
+    }
 
     if(s_codec == BT_PCM_CODEC_SBC) {
         if (s_sbc_ready_to_send) return;
