@@ -1,6 +1,6 @@
 # Rockbox erosqnative — Bluetooth A2DP Source
 
-**Last updated**: 2026-07-22 (C13 outdoor RF robustness; non-BT: wheel acceleration + letter overlay, RTC sync via settime.txt)
+**Last updated**: 2026-12-29 (C14 connection persistence + 48 kbps tier; panic screen exits on POWER)
 **Branch**: `bt-aac`
 **Target**: Surfans F20 DAP (Rockbox `erosqnative`, Ingenic X1000 SoC, MIPS32 bare-metal, HW4 revision)
 **Combo chip**: BCM4343A1 (WiFi + Bluetooth) — only BT brought up.
@@ -32,6 +32,10 @@ End-to-end Bluetooth audio at full quality: scan for nearby devices, pick one, p
 | Adaptive AAC bitrate (downshift on RF distress, auto-recover) | implemented 2026-07-22 (C13), needs outdoor-walk verification |
 | Link probe: TX power + RSSI + link quality every 4 s | implemented 2026-07-22 (C13) |
 | Stall watchdog (frozen link → auto reconnect) | implemented 2026-07-22 (C13), needs outdoor-walk verification |
+| Reconnect persistence (20 tries after a lost link) | implemented 2026-12 (C14), not yet seen in a log |
+| Boot autoconnect walks the whole bonded list | implemented 2026-12 (C14) |
+| AAC renegotiation as initiator when the sink picks SBC | implemented 2026-12 (C14), not yet seen in a log |
+| 48 kbps survival tier + backlog discard | implemented 2026-12 (C14), not yet seen in a log |
 
 Where it lives in the UI:
 - **Front-page `Bluetooth`** entry on the root menu — primary path. The parent menu shows **Devices / Audio quality / Link logging / Auto-connect / Turn Bluetooth off**, each with its value inline (DYNTEXT items routing through `option_screen` for persistence).
@@ -64,6 +68,7 @@ Pairing additional devices: open the BT menu → tap **MENU** to scan → pick t
 | ~~C13~~ | ~~Outdoor RF robustness.~~ **Done 2026-07-22** — analysis of the outdoor-walk link log (constant 60–200 ms send stalls, `slots max=1` LM downgrades, one 21 s frozen stretch with the ACL alive) + hardware research concluded the F20 side is the RF bottleneck (BCM4343A1 combo chip, single shared antenna, generic module patchram; TX pinned at its 12 dBm ceiling — confirmed live every probe round) and outdoors lacks the indoor multipath that fills body-shadow nulls. Three levers landed, one commit each: (1) **adaptive AAC bitrate** — 3 send gaps >200 ms in 10 s drop the encode rate a ladder step (128→96→64 k) mid-stream with no renegotiation (gotcha 36), 60 s clean recovers one step; (2) **link probe** — the txpow probe now chains Read_RSSI + Read_Link_Quality, logging `link tx=12/12 rssi=R lq=Q` (gotcha 38); (3) **stall watchdog** — ≥5 s with no successful media send → pending-switch + `gap_disconnect` → auto-reconnect (gotcha 37), rate-limited to one kick/30 s. Gotchas 36–38. |
 | ~~C13b~~ | ~~Adaptive-bitrate refinement after the verified walk.~~ **Done 2026-07-24** — upshift **probe backoff**: an upshift knocked back down within 2 min doubles the next clean-period requirement (60 s → 2/4/8 min cap, `AAC probe fail, next in Ns` in the log; reset by a fresh distress episode or a new negotiation), ending the 60 s up/down cycle in sustained marginal conditions. Link-log ring grown 256 → 2048 entries (walk sessions were dropping up to ~1700 lines between pause-flushes), on-card cap 256 KB → 1 MB. Downshift threshold deliberately left at 200 ms — healthy indoor sessions routinely show 60–170 ms gaps, so a lower trigger would false-positive indoors. |
 | ~~next~~ | ~~Outdoor walk verification.~~ **Passed 2026-07-23** (front-left pants pocket, BFP, user reports "definitely better outside"). Log shows the full C13 loop: `128000 -> 96000 (gaps)` at rssi ≈ −25/lq ≈ 85, second step `96000 -> 64000` 7 s later, then clean 87 pkt/2s windows at ~190 B; a `96000 -> 128000 (clean)` recovery earlier in the walk. **Worst stall all session: 300 ms** (pre-C13 walk: 21 s / 7.9 s / 1.7 s). Stall watchdog never fired — nothing froze. Zero MTU drops. RSSI ranged −33 (pocket) to +5 (out of pocket), TX pinned 12/12 throughout. Thresholds left as-is; ring overflow (`N dropped`) still swallows mid-session lines between pause-flushes — bump the ring only if a future diagnosis needs the missing stretch. |
+| ~~C14~~ | ~~Connection persistence.~~ **Implemented 2026-12** (commits `6ba8d8bd25`, `0d24b80eaf`) — from the 2026-12 link log: bonded-list autoconnect walk, 20-try reconnect after a stall kick or supervision timeout, deferred connects (single AVDTP slot), reconnect-as-initiator to recover AAC when the sink configures SBC itself, per-device `codec_hint`, 5.12 s page timeout, 48 kbps adaptation floor, backlog discard. **Needs real-world verification**: none of the new log lines (`retry as initiator`, `(backlog)`, `behind: held back`) has been observed yet. See the C14 section below. |
 
 ## Architecture
 
@@ -386,6 +391,8 @@ These are the non-obvious facts that, if missed, lose hours.
 
 39. **`sscanf` is declared in Rockbox's libc headers but NOT linked into the core firmware build** (plugins only). Core code that calls it compiles fine and dies at link time (`undefined reference to sscanf`). Parse with `strtol` by hand — see `settime_check_file()` in `apps/misc.c`. Don't "clean up" that parser back to sscanf.
 
+40. **Never issue a connect from inside the failure/release event of the previous connection.** BTstack has one AVDTP connection slot (`MAX_NR_AVDTP_CONNECTIONS 1`) and frees it only *after* emitting the event. A connect to another address from the handler finds no slot (rc 0x56); one to the same address latches onto the dying connection and gets `COMMAND_DISALLOWED`, which `do_connect` reads as "already coming up", so the reconnect silently never happens. Use `connect_deferred()` (20 ms run-loop timer).
+
 ## Non-BT fork features (wheel + clock)
 
 These ride the same fork but have nothing to do with Bluetooth. All are erosq-gated via config defines so they compile out with one line.
@@ -473,6 +480,37 @@ sync
 Device mounts at `/run/media/avery/F20/` (FAT32). Run `make zip` so the toolchain produces `rockbox.zip` containing the full `.rockbox/` tree; unzipping over the device replaces all firmware artifacts atomically.
 
 To re-extract the BCM patchram from a fresh stock firmware dump, see the artifacts list at the bottom of this file.
+
+## What changed since 2026-07-24 (C14 — connection persistence, 2026-12)
+
+Driven by the 2026-12 link log (52 sessions, ~11 h streaming). RF behaviour was fine (7 send gaps over 1 s in 4,362); the failures were in connection handling:
+
+- Both `stall N ms -> re-conn` kicks were followed by one failed 5 s page and then nothing until the player was rebooted.
+- Five sessions ran SBC although the sink does AAC: on an incoming connection the sink configures our SBC endpoint within ~200 ms and never looks at the AAC one, so the session loses AAC and the adaptive bitrate with it.
+- Boot autoconnect paged only `bonded[0]`. With that device off, nothing else was tried, and the stale target kept the hijack guard rejecting the earbuds' own reconnect.
+
+Landed in `bt-service.c` (commit `0d24b80eaf`):
+
+- **Autoconnect walk** — `s_auto_idx` steps through the bonded list in MRU order on each `sig fail`, then gives `bonded[0]` `RECONNECT_BOOT_TRIES` (6) more attempts. When everything fails `s_picked_valid` is cleared, so an unsolicited reconnect from any bonded device is accepted again.
+- **Reconnect persistence** — a stall kick or a supervision timeout (`rsn` 0x08) while streaming arms `s_reconn_left = RECONNECT_TRIES` (20), 3 s apart. A different bonded device connecting in during the retries wins. Any user command (connect / disconnect / forget) cancels the walk and the retries.
+- **Deferred connects** — see gotcha 40.
+- **Reconnect as initiator for AAC** — `cfg SBC` on a round where we did not run discovery (`s_we_selected` false) drops signaling and reconnects, which runs our AAC-first selection. At most once per 20 s (`AAC_UPGRADE_SPACING_MS`), so if the sink wins the race again SBC stands. Skipped when the bonded entry's `codec_hint` says our own negotiation with that device ended in SBC. Log: `SBC set by sink -> retry as initiator`.
+- **`codec_hint`** — one byte per `bt_bonded.dat` entry, taking over the old zero padding byte, so existing files read back as "unknown". Written only after a negotiation we initiated.
+- MRU promote for incoming connections too; page timeout 5.12 s (`gap_set_page_timeout(0x2000)`, was ~15 s).
+- **Link log** — dumped to the card before the ring is reset on `CONNECTION_COMPLETE` and again on disconnect. Disconnect reasons and failed attempts used to be logged and then wiped unwritten. `conn`, `sig fail` and `rej` lines carry the last two address bytes.
+
+Landed in `bt-pcm-sink.c` (commit `6ba8d8bd25`):
+
+- **48 kbps floor** (`AAC_ADAPT_FLOOR`), reached only by adaptation; the setting still offers 128/96/64. At 64 kbps a frame plus 16 B of headers is just over one DH3 (183 B) and costs two baseband packets; ~145 B at 48 kbps fits one.
+- **Backlog** — more than `BACKLOG_MAX_MS` (300) of audio owed to the sink is treated as distress: straight to the floor, and the excess is discarded down to `BACKLOG_KEEP_MS` (120) rather than sent late at 2.3x real time. Log: `AAC rate X -> 48000 (backlog)`, then one `behind: held back N ms` when caught up.
+
+Status: built into the firmware on the device since mid-December. None of the new paths has been observed in a link log yet, so treat all of the above as unverified.
+
+Also in this round, outside BT:
+
+- **Panic screen exits on POWER** (`system-x1000.c`, commit `f0f9a43e44`) — `system_exception_wait()` was `while(1)` for EROS_QN, so the only exit was a hard power-off, which cuts DRAM and loses the crash log. It now waits for POWER release-then-press and returns, and the callers reboot. Untested on a real panic; it assumes DRAM survives the watchdog reset. Press POWER briefly: a long hold may still power off.
+- **Letter overlay** (`apps/gui/list.c`, commit `b8cd18ad02`) — resolves language-ID item names with `P2STR` before reading the first letter.
+- **Database** — the stock default has auto-update off; after a re-sync that renames files the database keeps dead paths and albums stop playing from it. Rebuild on the device (Settings → General Settings → Database) or on the host with the `tools/database` build (`tools/configure`, target `erosqnative`, build type `D`), run from a scratch directory holding an empty `.rockbox/` and the card bind-mounted at `<microSD0>/` so the stored paths get the device's volume prefix; then copy the `database_*.tcd` files to the card's `/.rockbox/`.
 
 ## What changed since 2026-07-14 (C13 — outdoor RF robustness, 2026-07-22)
 
