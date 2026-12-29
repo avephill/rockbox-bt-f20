@@ -125,6 +125,27 @@ static struct bt_dev_info     s_bonded[BT_SERVICE_MAX_BONDED];
 static int                    s_n_bonded;
 static bool                   s_saved_this_session;
 
+/* Boot autoconnect walks the bonded list in MRU order: >= 0 is the index
+ * being paged, -1 means no walk in progress. Only trying bonded[0] meant
+ * that whenever the last-used device was off (a speaker), nothing else was
+ * ever tried — and the stale target then made the hijack guard reject the
+ * earbuds' own reconnect. Any explicit user command ends the walk. */
+static int                    s_auto_idx = -1;
+
+/* Codec negotiation bookkeeping, reset per signaling connection.
+ * s_we_selected: this round's SET_CONFIGURATION was ours (we ran discovery
+ * and chose). False when the sink configured our endpoint itself, which is
+ * what happens on an incoming connection — the link log shows sinks doing
+ * that pick SBC within ~200 ms and never look at the AAC endpoint, so the
+ * session silently loses AAC and with it the adaptive bitrate.
+ * s_upgrade_ms: when we last bounced a connection to renegotiate as
+ * initiator (0 = never). Rate-limited by time rather than a per-session
+ * flag so no ordering of release events can turn it into a reconnect loop. */
+#define AAC_UPGRADE_SPACING_MS 20000
+static bool                   s_we_selected;
+static bool                   s_cfg_is_aac;
+static uint32_t               s_upgrade_ms;
+
 /* When true, the BT thread auto-issues a connect_last as soon as HCI
  * reaches the WORKING state. Set by bt_service_enable_and_connect_last
  * (the boot-autoconnect entry point), cleared once consumed so manual
@@ -302,7 +323,8 @@ static uint8_t aac_config[6];
 struct bt_bonded_entry {
     uint8_t addr[6];
     uint8_t name_set;
-    uint8_t pad;
+    uint8_t codec_hint;      /* BT_CODEC_HINT_*; was zero padding, so old
+                              * files read back as "unknown" */
     char    name[BT_SERVICE_NAME_LEN];
 };
 
@@ -325,6 +347,7 @@ static void copy_entry_to_dev(struct bt_dev_info* d, const struct bt_bonded_entr
     memset(d, 0, sizeof(*d));
     memcpy(d->addr, e->addr, 6);
     d->name_set = e->name_set;
+    d->codec_hint = e->codec_hint;
     if(e->name_set) {
         size_t cp = sizeof(d->name) - 1;
         if(cp > sizeof(e->name)) cp = sizeof(e->name);
@@ -338,6 +361,7 @@ static void copy_dev_to_entry(struct bt_bonded_entry* e, const struct bt_dev_inf
     memset(e, 0, sizeof(*e));
     memcpy(e->addr, d->addr, 6);
     e->name_set = d->name_set;
+    e->codec_hint = d->codec_hint;
     if(d->name_set) {
         size_t cp = strlen(d->name);
         if(cp > sizeof(e->name)) cp = sizeof(e->name);
@@ -424,15 +448,21 @@ static void bonded_promote(const struct bt_dev_info* d)
     for(int i = 0; i < s_n_bonded; i++) {
         if(memcmp(s_bonded[i].addr, d->addr, 6) == 0) { existing = i; break; }
     }
+    /* The codec hint belongs to the bonded entry: the caller's copy may
+     * come from a scan result that never carried one. */
     if(existing == 0) {
         /* Already at head — refresh name in case the scan picked it up later. */
+        uint8_t hint = s_bonded[0].codec_hint;
         if(d->name_set) s_bonded[0] = *d;
+        s_bonded[0].codec_hint = hint;
         bonded_save();
         return;
     }
     if(existing > 0) {
         struct bt_dev_info hold = s_bonded[existing];
+        uint8_t hint = hold.codec_hint;
         if(d->name_set) hold = *d;
+        hold.codec_hint = hint;
         for(int i = existing; i > 0; i--) s_bonded[i] = s_bonded[i-1];
         s_bonded[0] = hold;
         bonded_save();
@@ -451,6 +481,15 @@ static int bonded_find(const uint8_t addr[6])
     for(int i = 0; i < s_n_bonded; i++)
         if(memcmp(s_bonded[i].addr, addr, 6) == 0) return i;
     return -1;
+}
+
+/* Remember how our own codec negotiation with this device ended. */
+static void bonded_set_codec_hint(const uint8_t addr[6], uint8_t hint)
+{
+    int i = bonded_find(addr);
+    if(i < 0 || s_bonded[i].codec_hint == hint) return;
+    s_bonded[i].codec_hint = hint;
+    bonded_save();
 }
 
 static void bonded_remove_at(int idx)
@@ -558,6 +597,52 @@ static void inquiry_add(uint8_t* pkt)
  * down) on the boot-autoconnect path when HCI reaches WORKING. */
 static void do_connect(const struct bt_dev_info* d);
 
+/* Connects issued in reaction to a failed/released connection must not run
+ * inside that event's handler. BTstack has a single AVDTP connection slot
+ * (MAX_NR_AVDTP_CONNECTIONS 1) and frees it only AFTER emitting the event:
+ * a connect to another address from the handler finds no slot (rc 0x56),
+ * and one to the same address latches onto the dying connection and gets
+ * COMMAND_DISALLOWED, which do_connect reads as "already coming up" — the
+ * reconnect then never happens. Run it from a run-loop timer instead, by
+ * which time the old connection is gone. */
+#define DEFERRED_CONNECT_MS 20
+static btstack_timer_source_t s_deferred_timer;
+static struct bt_dev_info     s_deferred_dev;
+
+static void deferred_connect_handler(btstack_timer_source_t* ts)
+{
+    (void)ts;
+    if(s_state == BT_STATE_OFF || s_state == BT_STATE_STREAMING) return;
+    do_connect(&s_deferred_dev);
+}
+
+static void connect_deferred_ms(const struct bt_dev_info* d, uint32_t ms)
+{
+    s_deferred_dev = *d;
+    btstack_run_loop_remove_timer(&s_deferred_timer);
+    btstack_run_loop_set_timer_handler(&s_deferred_timer, deferred_connect_handler);
+    btstack_run_loop_set_timer(&s_deferred_timer, ms);
+    btstack_run_loop_add_timer(&s_deferred_timer);
+}
+
+static void connect_deferred(const struct bt_dev_info* d)
+{
+    connect_deferred_ms(d, DEFERRED_CONNECT_MS);
+}
+
+/* Reconnect persistence. A link we lost without being asked to (stall
+ * watchdog kick, supervision timeout) used to get exactly one reconnect
+ * attempt; in the 2026-12 log both stall kicks were followed by a single
+ * failed 5 s page and then silence until the player was rebooted. Keep
+ * paging the same device, with a pause between attempts in which the
+ * device (or another bonded one) can connect in by itself. Also used at
+ * boot for a few more tries at the most recent device after the first
+ * walk through the bonded list found nobody. Any user command cancels. */
+#define RECONNECT_TRIES      20
+#define RECONNECT_BOOT_TRIES  6
+#define RECONNECT_PAUSE_MS 3000
+static int s_reconn_left;
+
 /* ---- Stall watchdog ---------------------------------------------------
  * A wedged retransmit stall can freeze the media path for a very long time
  * without dropping the link — the outdoor walk log has a 21 s send gap with
@@ -584,6 +669,7 @@ static void link_stall_recover(uint32_t stall_ms)
     if(!s_picked_valid || s_pending_switch) return;
     s_stall_last_kick_ms = now;
     bt_link_logf("stall %lu ms -> re-conn", (unsigned long)stall_ms);
+    s_reconn_left = RECONNECT_TRIES;
     memcpy(s_pending_switch_addr, s_picked.addr, 6);
     s_pending_switch = true;
     gap_disconnect(s_acl_handle);
@@ -631,6 +717,7 @@ static void hci_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_t
              * flag so a later disable+enable doesn't re-trigger. */
             if(s_autoconnect_on_ready && s_n_bonded > 0) {
                 s_autoconnect_on_ready = false;
+                s_auto_idx = 0;
                 do_connect(&s_bonded[0]);
             } else {
                 s_autoconnect_on_ready = false;
@@ -692,8 +779,13 @@ static void hci_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_t
     case HCI_EVENT_CONNECTION_COMPLETE: {
         uint8_t  st  = pkt[2];
         uint16_t hnd = pkt[3] | (pkt[4] << 8);
+        /* Flush what the previous link left behind before wiping the ring:
+         * its disconnect reason and any failed attempts in between were
+         * otherwise logged and then erased here without ever reaching the
+         * card. pkt[5..10] is the peer address, LSB first. */
+        bt_link_log_dump(ROCKBOX_DIR "/bt_link.log");
         bt_link_log_reset();
-        bt_link_logf("conn st=%u hnd=%04x", st, hnd);
+        bt_link_logf("conn st=%u hnd=%04x a=%02x%02x", st, hnd, pkt[6], pkt[5]);
         if(st == 0) {
             /* Arm the read-only TX-power probe on this link. */
             s_acl_handle = hnd;
@@ -716,6 +808,17 @@ static void hci_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_t
         btstack_run_loop_remove_timer(&s_txpow_timer);
         /* AVDTP layer will follow up with STREAM_RELEASED; reset state there. */
         if(rsn != 0) set_status("dis rsn=%02x", rsn);
+        /* Link supervision timeout mid-stream = walked out of range or a
+         * long body-shadow null. Come back on our own once it clears. */
+        if(rsn == ERROR_CODE_CONNECTION_TIMEOUT && s_state == BT_STATE_STREAMING
+           && s_picked_valid && !s_pending_switch) {
+            memcpy(s_pending_switch_addr, s_picked.addr, 6);
+            s_pending_switch = true;
+            s_reconn_left = RECONNECT_TRIES;
+        }
+        /* The A2DP RELEASED dump usually runs before this event, so write
+         * the reason out now — nothing is streaming on a dead link. */
+        bt_link_log_dump(ROCKBOX_DIR "/bt_link.log");
         break;
     }
     case HCI_EVENT_FLUSH_OCCURRED: {
@@ -857,15 +960,52 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
     switch(sub) {
     case A2DP_SUBEVENT_SIGNALING_CONNECTION_ESTABLISHED: {
         uint8_t st = a2dp_subevent_signaling_connection_established_get_status(pkt);
-        if(st != 0) {
-            set_state(BT_STATE_FAILED);
-            set_status("sig fail %u", st);
-            break;
-        }
         bd_addr_t addr;
         a2dp_subevent_signaling_connection_established_get_bd_addr(pkt, addr);
         uint16_t inc_cid =
             a2dp_subevent_signaling_connection_established_get_a2dp_cid(pkt);
+        if(st != 0) {
+            bt_link_logf("sig fail %u a=%02x%02x", st, addr[4], addr[5]);
+            /* A late failure of an attempt we already moved on from (a
+             * bonded device connected in while we were paging another)
+             * must not disturb the live session. */
+            if(s_picked_valid && memcmp(s_picked.addr, addr, 6) != 0)
+                break;
+            if(s_reconn_left > 0 && s_picked_valid) {
+                s_reconn_left--;
+                set_status("retry (%d left)", s_reconn_left);
+                connect_deferred_ms(&s_picked, RECONNECT_PAUSE_MS);
+                break;
+            }
+            /* Boot autoconnect: that device is off or out of range, try
+             * the next bonded one. */
+            if(s_auto_idx >= 0 && s_auto_idx + 1 < s_n_bonded) {
+                s_auto_idx++;
+                /* Retarget now so the failed STREAM_ESTABLISHED that
+                 * follows for the old device is ignored. */
+                s_picked = s_bonded[s_auto_idx];
+                connect_deferred(&s_bonded[s_auto_idx]);
+                break;
+            }
+            if(s_auto_idx >= 0 && s_n_bonded > 0) {
+                /* Whole list tried once; keep trying the most recent
+                 * device for a while (buds still in the case, etc.). */
+                s_auto_idx = -1;
+                s_reconn_left = RECONNECT_BOOT_TRIES;
+                s_picked = s_bonded[0];
+                connect_deferred_ms(&s_bonded[0], RECONNECT_PAUSE_MS);
+                break;
+            }
+            s_auto_idx = -1;
+            /* Drop the target. Leaving it valid kept the hijack guard
+             * below armed for a device that isn't there, so every other
+             * device's own reconnect was rejected until the user picked
+             * one by hand. */
+            s_picked_valid = false;
+            set_state(BT_STATE_FAILED);
+            set_status("sig fail %u", st);
+            break;
+        }
         /* Auto-reconnect hijack guard. If we're actively trying to reach a
          * specific device (s_picked_valid — an explicit connect or a
          * device-switch in flight) and a DIFFERENT device connected, this is
@@ -874,9 +1014,18 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
          * s_a2dp_cid and steal the session — that was the "had to forget the
          * device to switch" bug. When s_picked is NOT valid (idle), we still
          * accept unsolicited reconnects (turn buds on → they reconnect). */
+        if(s_reconn_left > 0 && s_picked_valid
+           && memcmp(s_picked.addr, addr, 6) != 0) {
+            /* We are only retrying in the background; a different bonded
+             * device that connects in by itself wins. */
+            int b = bonded_find(addr);
+            if(b >= 0) s_picked = s_bonded[b];
+        }
         if(s_picked_valid && memcmp(s_picked.addr, addr, 6) != 0) {
             a2dp_source_disconnect(inc_cid);
             set_status("rej %02X%02X", addr[4], addr[5]);
+            bt_link_logf("rej a=%02x%02x (want %02x%02x)", addr[4], addr[5],
+                         s_picked.addr[4], s_picked.addr[5]);
             break;
         }
         /* Pick up the cid (works for both outgoing connects and incoming
@@ -884,9 +1033,20 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
          * and transition to CONNECTING so a subsequent connect_last call
          * does not redundantly try to set up a stream that BTstack will
          * already drive to STREAM_ESTABLISHED on its own. */
+        s_auto_idx = -1;
+        s_reconn_left = 0;
+        btstack_run_loop_remove_timer(&s_deferred_timer);
         s_a2dp_cid = inc_cid;
-        if(s_state == BT_STATE_READY) set_state(BT_STATE_CONNECTING);
+        if(s_state == BT_STATE_READY || s_state == BT_STATE_FAILED)
+            set_state(BT_STATE_CONNECTING);
         set_status("signaling ok");
+        /* Every new connection gets its MRU promote, incoming ones too —
+         * this flag used to be re-armed only by do_connect, so a device
+         * that always connected in by itself never reached the head of
+         * the list and boot autoconnect kept paging something else. */
+        s_saved_this_session = false;
+        s_we_selected = false;
+        s_cfg_is_aac = false;
         /* Fresh negotiation — clear any codec choice from a prior session so
          * CAPABILITIES_COMPLETE only acts on this round's SEP discovery.
          * (s_force_sbc deliberately survives: the SBC-retry reconnect passes
@@ -994,6 +1154,7 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
 #endif
     case A2DP_SUBEVENT_SIGNALING_CAPABILITIES_COMPLETE: {
         uint16_t cid = a2dp_subevent_signaling_capabilities_complete_get_a2dp_cid(pkt);
+        s_we_selected = true;
 #if BT_AAC_BACKEND != BT_AAC_BACKEND_STUB
         if(s_cap_aac_seen && s_local_seid_aac && !s_force_sbc) {
             uint8_t rc = a2dp_source_set_config_mpeg_aac(
@@ -1041,6 +1202,28 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
             a2dp_subevent_signaling_media_codec_sbc_configuration_get_channel_mode(pkt);
         bt_pcm_sink_set_sbc_config(freq, bl, sb, al, cm, mp);
         bt_link_logf("cfg SBC %u/%u/%u bp=%u", freq, bl, sb, mp);
+        s_cfg_is_aac = false;
+#if BT_AAC_BACKEND != BT_AAC_BACKEND_STUB
+        /* The sink configured SBC on its own (incoming connection) and we
+         * never got to offer AAC. Unless we already know this device ends
+         * up on SBC anyway, drop the signaling channel and reconnect as
+         * the initiator, which runs our own discovery + AAC-first choice
+         * — the same path as a connect from the Devices screen. Rate-limited:
+         * if the sink wins the race again, SBC stands. */
+        uint32_t now = btstack_run_loop_get_time_ms();
+        if(!s_we_selected && s_local_seid_aac
+           && (s_upgrade_ms == 0 || now - s_upgrade_ms > AAC_UPGRADE_SPACING_MS)
+           && s_picked_valid && !s_pending_switch && s_a2dp_cid) {
+            int b = bonded_find(s_picked.addr);
+            if(b < 0 || s_bonded[b].codec_hint != BT_CODEC_HINT_SBC) {
+                s_upgrade_ms = now ? now : 1;
+                bt_link_logf("SBC set by sink -> retry as initiator");
+                memcpy(s_pending_switch_addr, s_picked.addr, 6);
+                s_pending_switch = true;
+                a2dp_source_disconnect(s_a2dp_cid);
+            }
+        }
+#endif
         break;
     }
 #if BT_AAC_BACKEND != BT_AAC_BACKEND_STUB
@@ -1051,6 +1234,7 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
         uint32_t br   = a2dp_subevent_signaling_media_codec_mpeg_aac_configuration_get_bit_rate(pkt);
         uint8_t  vbr  = a2dp_subevent_signaling_media_codec_mpeg_aac_configuration_get_vbr(pkt);
         bt_pcm_sink_set_aac_config(freq, ch, br, vbr != 0);
+        s_cfg_is_aac = true;
         bt_link_logf("cfg AAC %lu/%uch %lub vbr=%u",
                      (unsigned long)freq, ch, (unsigned long)br, vbr);
         break;
@@ -1076,6 +1260,11 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
                 bonded_promote(&s_picked);
                 s_saved_this_session = true;
             }
+            /* Only our own negotiation says anything about the device:
+             * a sink-chosen SBC doesn't mean it can't do AAC. */
+            if(s_picked_valid && s_we_selected)
+                bonded_set_codec_hint(s_picked.addr,
+                    s_cfg_is_aac ? BT_CODEC_HINT_AAC : BT_CODEC_HINT_SBC);
             /* Start the actual endpoint that AVDTP selected (SBC seid for
              * SBC, AAC seid for AAC) — using a hardcoded seid here would
              * start the wrong endpoint when both are advertised. */
@@ -1083,6 +1272,14 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
                 a2dp_subevent_stream_established_get_local_seid(pkt);
             (void)a2dp_source_start_stream(s_a2dp_cid, live_seid);
         } else {
+            /* BTstack pairs every failed outgoing attempt with one of
+             * these. Ignore it when it is about a device we have already
+             * moved on from (autoconnect walk, or another device connected
+             * in meanwhile). */
+            bd_addr_t faddr;
+            a2dp_subevent_stream_established_get_bd_addr(pkt, faddr);
+            if(s_picked_valid && memcmp(s_picked.addr, faddr, 6) != 0)
+                break;
             set_state(BT_STATE_FAILED);
             set_status("stream fail %u", st);
         }
@@ -1153,7 +1350,7 @@ static void a2dp_packet_handler(uint8_t type, uint16_t ch, uint8_t* pkt, uint16_
                 int b = bonded_find(s_pending_switch_addr);
                 if(b >= 0) d = s_bonded[b];
             }
-            do_connect(&d);
+            connect_deferred(&d);
         }
         break;
     default:
@@ -1282,6 +1479,15 @@ static void do_disconnect(void)
 
 static void process_one_command(int cmd, const bd_addr_t cmd_addr)
 {
+    /* The user took over: stop the boot autoconnect walk, and let their
+     * connection have its own shot at the AAC renegotiation. */
+    if(cmd == BT_CMD_CONNECT_LAST || cmd == BT_CMD_CONNECT_ADDR
+       || cmd == BT_CMD_DISCONNECT || cmd == BT_CMD_FORGET) {
+        s_auto_idx = -1;
+        s_upgrade_ms = 0;
+        s_reconn_left = 0;
+        btstack_run_loop_remove_timer(&s_deferred_timer);
+    }
     switch(cmd) {
     case BT_CMD_SCAN_START:
         if(s_scanning) break;       /* already scanning */
@@ -1499,6 +1705,11 @@ static void bt_thread_main(void)
     hci_enable_acl_packet_types(ACL_PACKET_TYPES_DM1 | ACL_PACKET_TYPES_DH1
                                  | ACL_PACKET_TYPES_DM3 | ACL_PACKET_TYPES_DH3);
     hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);
+    /* 5.12 s page timeout (BTstack default is ~15 s). A device that is on
+     * and in range answers a page in a second or two; the boot autoconnect
+     * walk pays this once per absent device, and nothing can connect in
+     * while a page is outstanding (single AVDTP slot). */
+    gap_set_page_timeout(0x2000);
 
     l2cap_init();
     sdp_init();
@@ -1624,6 +1835,11 @@ int bt_service_enable(void)
     s_a2dp_cid            = 0;
     s_picked_valid        = false;
     s_saved_this_session  = false;
+    s_auto_idx            = -1;
+    s_we_selected         = false;
+    s_cfg_is_aac          = false;
+    s_upgrade_ms          = 0;
+    s_reconn_left         = 0;
     s_autoconnect_on_ready = false;
     s_scanning            = false;
     s_pending_switch      = false;

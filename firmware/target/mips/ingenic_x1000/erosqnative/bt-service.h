@@ -44,7 +44,13 @@ struct bt_dev_info {
     int8_t  rssi;
     uint8_t name_set;
     uint8_t rssi_set;
+    /* Bonded entries only: what codec negotiation ended in the last time
+     * WE were the AVDTP initiator. BT_CODEC_HINT_*; 0 = not learned yet. */
+    uint8_t codec_hint;
 };
+#define BT_CODEC_HINT_UNKNOWN 0
+#define BT_CODEC_HINT_AAC     1
+#define BT_CODEC_HINT_SBC     2
 
 /* ---- lifecycle ---- */
 
