@@ -402,6 +402,20 @@ void system_exception_wait(void)
 {
 #ifdef FIIO_M3K
     while(button_read_device() != (BUTTON_POWER|BUTTON_VOL_DOWN));
+#elif defined(EROS_QN)
+    /* Return on a fresh POWER press so panicf()/the exception handler falls
+     * through to system_reboot(). A warm reboot keeps DRAM powered, which is
+     * what lets crash_log drain the panic to /.rockbox/crash.log on the next
+     * boot; a hard power-off (the only exit there used to be) loses it.
+     * IRQs are off here, so poll the GPIOs and debounce by counting reads.
+     * Wait for release first: a button held when the crash hit must not
+     * dismiss the panic screen before it can be read. */
+    int n = 0;
+    while(n < 20000)
+        n = (button_read_device() & BUTTON_POWER) ? 0 : n + 1;
+    n = 0;
+    while(n < 20000)
+        n = (button_read_device() & BUTTON_POWER) ? n + 1 : 0;
 #else
     while(1);
 #endif
